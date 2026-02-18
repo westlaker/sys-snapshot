@@ -9,13 +9,13 @@
 #
 # Notes:
 # - Best-effort: missing tools are skipped; failures go to SKIPPED.txt
-# - Some data requires root (dmidecode, full dmesg on restricted systems, smartctl, firewall rules, etc.)
-# - This script avoids reading obvious secrets (e.g., /etc/shadow) but still collects sensitive config/state.
+# - Some data requires root (dmidecode, SMART, firewall rules, full journal, etc.)
+# - This script collects sensitive info (IPs/MACs/routes/packages/processes). Review before sharing.
 
 set -euo pipefail
 IFS=$'\n\t'
 
-VERSION="1.2"
+VERSION="1.3"
 
 OUTDIR=""
 DO_TAR=0
@@ -226,6 +226,32 @@ run_if_have "lsmod" "kernel/lsmod.txt" lsmod
 run_cmd "kernel/modules_loaded_proc.txt" bash -lc 'cat /proc/modules 2>/dev/null || true'
 run_cmd "kernel/vulnerabilities.txt" bash -lc 'for f in /sys/devices/system/cpu/vulnerabilities/*; do echo "== $f =="; cat "$f" 2>/dev/null; echo; done'
 
+# Persistent kernel tuning + kernel build config (NEW)
+run_cmd "kernel/sysctl_conf_files.txt" bash -lc '
+  echo "== /etc/sysctl.conf =="; cat /etc/sysctl.conf 2>/dev/null || true; echo
+  for d in /etc/sysctl.d /run/sysctl.d /usr/local/lib/sysctl.d /usr/lib/sysctl.d /lib/sysctl.d; do
+    if [[ -d "$d" ]]; then
+      echo "== Directory: $d =="
+      ls -la "$d" 2>/dev/null || true
+      echo
+      for f in "$d"/*.conf; do
+        [[ -r "$f" ]] || continue
+        echo "---- $f ----"
+        sed -n "1,200p" "$f" 2>/dev/null || true
+        echo
+      done
+    fi
+  done
+'
+
+run_cmd "kernel/kernel_build_config.txt" bash -lc '
+  echo "== /boot/config-$(uname -r) =="
+  cat "/boot/config-$(uname -r)" 2>/dev/null || true
+  echo
+  echo "== /proc/config.gz (if enabled) =="
+  zcat /proc/config.gz 2>/dev/null || true
+'
+
 # --- CPU / FREQ / TOPOLOGY ---
 run_if_have "lscpu" "hw/lscpu.txt" lscpu
 run_if_have "lscpu" "hw/lscpu_extended.txt" lscpu -e
@@ -247,7 +273,6 @@ run_cmd "hw/cpufreq_sysfs.txt" bash -lc '
         printf "%-20s : %s\n" "$f" "$(cat "$p" 2>/dev/null)"
       fi
     done
-    # current freq (best-effort)
     if [[ -r "$cpu/cpufreq/scaling_cur_freq" ]]; then
       printf "%-20s : %s\n" "scaling_cur_freq" "$(cat "$cpu/cpufreq/scaling_cur_freq" 2>/dev/null)"
     elif [[ -r "$cpu/cpufreq/cpuinfo_cur_freq" ]]; then
@@ -277,6 +302,24 @@ run_cmd "hw/hugepages_thp.txt" bash -lc '
       echo "$f: $(cat "$f" 2>/dev/null)"
     fi
   done
+'
+
+# Deeper hugepages sysfs (NEW)
+run_cmd "hw/hugepages_sysfs.txt" bash -lc '
+  if [[ -d /sys/kernel/mm/hugepages ]]; then
+    for hp in /sys/kernel/mm/hugepages/hugepages-*; do
+      [[ -d "$hp" ]] || continue
+      echo "== $(basename "$hp") =="
+      for f in nr_hugepages free_hugepages resv_hugepages surplus_hugepages; do
+        [[ -r "$hp/$f" ]] && echo "$f: $(cat "$hp/$f")"
+      done
+      echo
+    done
+  else
+    echo "No /sys/kernel/mm/hugepages found."
+  fi
+  echo "== hugetlbfs mounts (findmnt) =="
+  command -v findmnt >/dev/null 2>&1 && findmnt -t hugetlbfs 2>/dev/null || true
 '
 
 run_cmd "hw/numa_sysfs.txt" bash -lc '
@@ -353,6 +396,44 @@ run_cmd "hw/pci_sysfs_links.txt" bash -lc '
   fi
 '
 
+# PCIe Gen labeling summary (NEW)
+run_cmd "hw/pcie_link_summary.txt" bash -lc '
+  pcie_gen() {
+    # Map common PCIe link speeds to generations.
+    # Gen1 2.5, Gen2 5.0, Gen3 8.0, Gen4 16.0, Gen5 32.0, Gen6 64.0 GT/s
+    case "$1" in
+      2.5*)  echo "Gen1" ;;
+      5.0*)  echo "Gen2" ;;
+      8.0*)  echo "Gen3" ;;
+      16.0*) echo "Gen4" ;;
+      32.0*) echo "Gen5" ;;
+      64.0*) echo "Gen6" ;;
+      *)     echo "Unknown" ;;
+    esac
+  }
+
+  printf "%-14s %-10s %-8s %-10s %-10s %-8s %-10s %s\n" "BDF" "CUR_SPD" "CUR_W" "CUR_GEN" "MAX_SPD" "MAX_W" "MAX_GEN" "DRIVER"
+  printf "%-14s %-10s %-8s %-10s %-10s %-8s %-10s %s\n" "--------------" "----------" "--------" "----------" "----------" "--------" "----------" "------"
+
+  for d in /sys/bus/pci/devices/*; do
+    [[ -d "$d" ]] || continue
+    bdf=$(basename "$d")
+    cur_spd=$(cat "$d/current_link_speed" 2>/dev/null || echo "-")
+    cur_w=$(cat "$d/current_link_width" 2>/dev/null || echo "-")
+    max_spd=$(cat "$d/max_link_speed" 2>/dev/null || echo "-")
+    max_w=$(cat "$d/max_link_width" 2>/dev/null || echo "-")
+    drv="-"
+    [[ -L "$d/driver" ]] && drv=$(basename "$(readlink -f "$d/driver")")
+
+    cur_gen=$(pcie_gen "$cur_spd")
+    max_gen=$(pcie_gen "$max_spd")
+
+    if [[ "$cur_spd" != "-" || "$max_spd" != "-" ]]; then
+      printf "%-14s %-10s %-8s %-10s %-10s %-8s %-10s %s\n" "$bdf" "$cur_spd" "x$cur_w" "$cur_gen" "$max_spd" "x$max_w" "$max_gen" "$drv"
+    fi
+  done
+'
+
 # --- STORAGE / DISKS / FS / RAID / LVM ---
 run_if_have "lsblk" "storage/lsblk.txt" lsblk -a -o NAME,KNAME,TYPE,SIZE,MODEL,SERIAL,WWN,TRAN,ROTA,MOUNTPOINT,FSTYPE,UUID,PARTUUID,PKNAME,MAJ:MIN,HCTL
 run_if_have "blkid" "storage/blkid.txt" blkid
@@ -392,11 +473,9 @@ run_if_have "nvme" "storage/nvme_list_subsys.txt" nvme list-subsys 2>/dev/null |
 # Optional: SMART / NVMe smart logs (root usually required)
 if [[ "$INCLUDE_SMART" -eq 1 ]]; then
   if have smartctl; then
-    # best-effort enumerate disks (not partitions)
     run_cmd "storage/smartctl_version.txt" smartctl --version
     disks=()
     if have lsblk; then
-      # TYPE "disk" only
       while IFS= read -r line; do
         name="$(awk '{print $1}' <<<"$line")"
         disks+=("/dev/$name")
@@ -408,7 +487,6 @@ if [[ "$INCLUDE_SMART" -eq 1 ]]; then
 
     for dev in "${disks[@]:-}"; do
       bn="$(sanitize "$(basename "$dev")")"
-      # Use longer timeout for SMART since some devices are slow
       if [[ ${EUID:-99999} -eq 0 ]]; then
         run_cmd_to "$TIMEOUT_SMART" "storage/smartctl/smartctl_${bn}.txt" smartctl -a "$dev"
       elif [[ ${#SUDO[@]} -gt 0 ]]; then
@@ -422,7 +500,6 @@ if [[ "$INCLUDE_SMART" -eq 1 ]]; then
   fi
 
   if have nvme; then
-    # NVMe smart logs (best-effort)
     mkdir -p "$OUTDIR/storage/nvme_smart"
     echo "storage/nvme_smart/" >>"$MANIFEST"
     for n in /dev/nvme[0-9]; do
@@ -472,7 +549,6 @@ if [[ -d /sys/class/net ]]; then
       run_cmd "${base}/ip_link_stats.txt" ip -s link show dev "$iface"
     fi
 
-    # sysfs stats
     run_cmd "${base}/sysfs_info.txt" bash -lc "
       echo 'iface: $iface'
       echo
@@ -506,6 +582,53 @@ if [[ -d /sys/class/net ]]; then
     fi
   done
 fi
+
+# SR-IOV summary (NEW)
+run_cmd "net/sriov_summary.txt" bash -lc '
+  echo "SR-IOV summary (best-effort)"
+  echo
+
+  if [[ ! -d /sys/bus/pci/devices ]]; then
+    echo "No /sys/bus/pci/devices found."
+    exit 0
+  fi
+
+  for dev in /sys/bus/pci/devices/*; do
+    [[ -d "$dev" ]] || continue
+    if [[ -r "$dev/sriov_totalvfs" ]]; then
+      bdf=$(basename "$dev")
+      total=$(cat "$dev/sriov_totalvfs" 2>/dev/null || echo "?")
+      num=$(cat "$dev/sriov_numvfs" 2>/dev/null || echo "?")
+      driver="(none)"
+      [[ -L "$dev/driver" ]] && driver=$(basename "$(readlink -f "$dev/driver")")
+
+      echo "== PF $bdf =="
+      echo "driver         : $driver"
+      echo "sriov_totalvfs  : $total"
+      echo "sriov_numvfs    : $num"
+
+      if [[ -d "$dev/net" ]]; then
+        echo -n "pf netdev(s)   : "
+        ls "$dev/net" 2>/dev/null | tr "\n" " "; echo
+      fi
+
+      vfcount=0
+      for vf in "$dev"/virtfn*; do
+        [[ -L "$vf" ]] || continue
+        vfpath=$(readlink -f "$vf" 2>/dev/null || true)
+        vfbdf=$(basename "$vfpath" 2>/dev/null || echo "?")
+        echo "  - VF: $vfbdf"
+        if [[ -d "$vfpath/net" ]]; then
+          echo -n "    netdev(s): "
+          ls "$vfpath/net" 2>/dev/null | tr "\n" " "; echo
+        fi
+        vfcount=$((vfcount+1))
+      done
+      [[ $vfcount -eq 0 ]] && echo "  (no virtfn* exposed / no VFs enabled)"
+      echo
+    fi
+  done
+'
 
 # Firewall / security (best-effort)
 run_root_if_have "nft" "net/nft_ruleset.txt" nft list ruleset
